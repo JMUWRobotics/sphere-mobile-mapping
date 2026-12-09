@@ -1,10 +1,69 @@
 #include <geometry_msgs/Pose.h>
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <Eigen/Eigenvalues>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_reduce.h>
 #include <tbb/parallel_for.h>
+#include <tbb/parallel_sort.h>
+#include <tbb/partitioner.h>
 #include "lio_node.hpp"
+
+namespace
+{
+    // Minimum number of elements per TBB task for cheap per-element work
+    constexpr size_t kGrain = 256;
+
+    bool computeScanStatistics(const pcl::PointCloud<PointType> &cloud,
+                               double &median_range, double &sparsity)
+    {
+        constexpr size_t kNeighbors = 5;
+        std::vector<Eigen::Vector3d> points;
+        std::vector<double> ranges;
+        points.reserve(cloud.size());
+        ranges.reserve(cloud.size());
+        for (const auto &point : cloud)
+        {
+            const Eigen::Vector3d p(point.x, point.y, point.z);
+            if (!p.allFinite())
+                return false;
+            points.push_back(p);
+            ranges.push_back(p.norm());
+        }
+        if (points.size() <= kNeighbors)
+            return false;
+
+        const auto middle = ranges.begin() + ranges.size() / 2;
+        std::nth_element(ranges.begin(), middle, ranges.end());
+        median_range = *middle;
+        if (ranges.size() % 2 == 0)
+            median_range = (median_range + *std::max_element(ranges.begin(), middle)) / 2.0;
+
+        kd_tree_t tree(3, points, 10);
+        double distance_sum = 0.0;
+        for (size_t i = 0; i < points.size(); ++i)
+        {
+            size_t indices[kNeighbors + 1];
+            double squared_distances[kNeighbors + 1];
+            const size_t found = tree.index->knnSearch(points[i].data(), kNeighbors + 1,
+                                                       indices, squared_distances);
+            size_t neighbors = 0;
+            for (size_t j = 0; j < found && neighbors < kNeighbors; ++j)
+            {
+                if (indices[j] != i)
+                {
+                    distance_sum += std::sqrt(squared_distances[j]);
+                    ++neighbors;
+                }
+            }
+            if (neighbors != kNeighbors)
+                return false;
+        }
+        sparsity = distance_sum / (static_cast<double>(points.size()) * kNeighbors);
+        return std::isfinite(median_range) && std::isfinite(sparsity);
+    }
+}
 
 namespace
 {
@@ -33,30 +92,20 @@ namespace
     }
 }
 
-void LIONode::transformPoints(const Sophus::SE3d &T, std::vector<Eigen::Vector3d> &points)
+void LIONode::transformPointsAndCovariances(const Sophus::SE3d &T, std::vector<Eigen::Vector3d> &points, std::vector<Eigen::Matrix3d> &covariances)
 {
-    // Apply SE3 transform to each point in parallel using TBB.
+    const Eigen::Matrix3d R = T.rotationMatrix();
+    const Eigen::Matrix3d Rt = R.transpose();
+    const Eigen::Vector3d t = T.translation();
+    const size_t n = std::min(points.size(), covariances.size());
     tbb::parallel_for(
-        tbb::blocked_range<size_t>(0, points.size()),
+        tbb::blocked_range<size_t>(0, n, kGrain),
         [&](const tbb::blocked_range<size_t> &range)
         {
             for (size_t i = range.begin(); i < range.end(); ++i)
             {
-                points[i] = T * points[i];
-            }
-        });
-}
-
-void LIONode::transformCovariances(const Sophus::SE3d &T, std::vector<Eigen::Matrix3d> &covariances)
-{
-    // Apply SE3 transform to each matrix in parallel using TBB.
-    tbb::parallel_for(
-        tbb::blocked_range<size_t>(0, covariances.size()),
-        [&](const tbb::blocked_range<size_t> &range)
-        {
-            for (size_t i = range.begin(); i < range.end(); ++i)
-            {
-                covariances[i] = T.rotationMatrix() * covariances[i] * T.rotationMatrix().transpose();
+                points[i] = R * points[i] + t;
+                covariances[i] = R * covariances[i] * Rt;
             }
         });
 }
@@ -84,7 +133,7 @@ std::pair<std::vector<Eigen::Vector3d>, std::vector<Eigen::Vector3d>> LIONode::c
 {
     const size_t N = pc_in->points.size();
     const int kNN = config_.target_NN_k;
-    std::vector<bool> valid(N);
+    std::vector<uint8_t> valid(N, 0); // not vector<bool>: its packed bits would race between threads
     std::vector<std::vector<Eigen::Vector3d>> target_all(N);
 
     std::vector<Eigen::Vector3d> source(N), target;
@@ -92,16 +141,14 @@ std::pair<std::vector<Eigen::Vector3d>, std::vector<Eigen::Vector3d>> LIONode::c
     // calculate covariances for target points
     // get target points as box range from the ikd tree and voxelize them
     // build target kd tree
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, N),
+    // ikd-Tree searches are read-only and may run concurrently as long as nobody modifies the tree
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, N, 64),
         [&](const tbb::blocked_range<size_t> &range)
         {
-            // thread-local temporaries to avoid repeated allocations and contention
-            thread_local PointVector nearest_neighbour(kNN);
-            thread_local std::vector<float> distance;
+            PointVector nearest_neighbour;
+            std::vector<float> distance;
             for (size_t i = range.begin(); i < range.end(); ++i)
             {
-                nearest_neighbour.clear();
-                distance.clear();
                 ikdtree_ptr_->Nearest_Search(pc_in->points[i], kNN, nearest_neighbour, distance, 5);
                 if (!nearest_neighbour.empty())
                 {
@@ -112,7 +159,7 @@ std::pair<std::vector<Eigen::Vector3d>, std::vector<Eigen::Vector3d>> LIONode::c
                         const auto &nn = nearest_neighbour[k];
                         target_all[i].push_back(Eigen::Vector3d(nn.x, nn.y, nn.z));
                     }
-                    valid[i] = true;
+                    valid[i] = 1;
                 }
                 source[i] = Eigen::Vector3d(pc_in->points[i].x, pc_in->points[i].y, pc_in->points[i].z);
             }
@@ -125,6 +172,18 @@ std::pair<std::vector<Eigen::Vector3d>, std::vector<Eigen::Vector3d>> LIONode::c
             target.insert(target.end(), target_all[i].begin(), target_all[i].end());
         }
     }
+    // Neighbourhoods of different source points overlap, so the same map point appears multiple times.
+    // Duplicates would bias the target covariances and inflate the target kd-tree.
+    const auto lexLess = [](const Eigen::Vector3d &a, const Eigen::Vector3d &b)
+    {
+        if (a.x() != b.x()) return a.x() < b.x();
+        if (a.y() != b.y()) return a.y() < b.y();
+        return a.z() < b.z();
+    };
+    tbb::parallel_sort(target.begin(), target.end(), lexLess);
+    target.erase(std::unique(target.begin(), target.end(),
+                             [](const Eigen::Vector3d &a, const Eigen::Vector3d &b) { return a == b; }),
+                 target.end());
     return std::make_pair(source, target);
 }
 
@@ -138,7 +197,7 @@ void LIONode::find_correspondences_and_calculate_error(std::vector<Eigen::Vector
     std::vector<double> match_dist2(source.size(), 0.0);
 
     const double max_dist_sq = max_correspondence_distance * max_correspondence_distance;
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, source.size()),
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, source.size(), 64),
         [&](const tbb::blocked_range<size_t> &range)
         {
             std::vector<size_t> nn_index(1);
@@ -202,27 +261,46 @@ bool LIONode::registerPointsGICP(const pcl::PointCloud<PointType>::Ptr &pc_in,
                                  double &matching_error)
 {
     auto gicp_t0 = std::chrono::high_resolution_clock::now();
+    double median_range = 0.0;
+    double scan_sparsity = 0.0;
+    const bool scan_stats_valid = computeScanStatistics(*pc_in, median_range, scan_sparsity);
+    if (scan_stats_valid)
+    {
+        if (!degeneracy_scan_stats_initialized_)
+        {
+            degeneracy_spaciousness_ = median_range;
+            degeneracy_sparsity_ = scan_sparsity;
+            degeneracy_scan_stats_initialized_ = true;
+        }
+        else
+        {
+            degeneracy_spaciousness_ = 0.95 * degeneracy_spaciousness_ + 0.05 * median_range;
+            degeneracy_sparsity_ = 0.95 * degeneracy_sparsity_ + 0.05 * scan_sparsity;
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lock(mtx_kdtree_);
         if (ikdtree_ptr_->Root_Node == nullptr)
         { 
+            ROS_WARN_STREAM("Degeneracy metric unavailable (empty map), scan stamp_us=" << pc_in->header.stamp);
             registered_pose = initial_guess;
             return true;
         }
     }
 
-    auto pc_tf = boost::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+    auto pc_tf = pcl::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
     pc_tf->points.reserve(pc_in->points.size());
     pcl::transformPointCloud(*pc_in, *pc_tf, initial_guess.translation(), initial_guess.unit_quaternion());
     std::vector<Eigen::Vector3d> source;
     std::vector<Eigen::Vector3d> target;
-    {
-        std::lock_guard<std::mutex> lock(mtx_kdtree_);
-        std::tie(source, target) = construct_source_and_target_pc(pc_tf);
-    }
+    // The tree is only modified from processPoints() (never concurrently with this call), so the
+    // parallel read-only searches run without holding mtx_kdtree_.
+    std::tie(source, target) = construct_source_and_target_pc(pc_tf);
 
     if (source.empty() || target.empty())
     {
+        ROS_WARN_STREAM("Degeneracy metric unavailable (empty source/target), scan stamp_us=" << pc_in->header.stamp);
         ROS_WARN_STREAM("GICP skipped: empty source/target set (source=" << source.size() << ", target=" << target.size() << ")");
         registered_pose = initial_guess;
         matching_error = std::numeric_limits<double>::infinity();
@@ -240,7 +318,7 @@ bool LIONode::registerPointsGICP(const pcl::PointCloud<PointType>::Ptr &pc_in,
     const Eigen::Matrix3d C = Eigen::Vector3d(epsilon_, 1, 1).asDiagonal();
 
     tbb::parallel_for(
-        tbb::blocked_range<size_t>(0, normals_source.size()),
+        tbb::blocked_range<size_t>(0, normals_source.size(), kGrain),
         [&](const tbb::blocked_range<size_t> &range)
         {
             for (size_t i = range.begin(); i < range.end(); ++i)
@@ -252,7 +330,7 @@ bool LIONode::registerPointsGICP(const pcl::PointCloud<PointType>::Ptr &pc_in,
     );
 
     tbb::parallel_for(
-        tbb::blocked_range<size_t>(0, normals_target.size()),
+        tbb::blocked_range<size_t>(0, normals_target.size(), kGrain),
         [&](const tbb::blocked_range<size_t> &range)
         {
             for (size_t i = range.begin(); i < range.end(); ++i)
@@ -274,6 +352,7 @@ bool LIONode::registerPointsGICP(const pcl::PointCloud<PointType>::Ptr &pc_in,
     if (max_correspondence_distance > 0.0 && !source.empty() && !target.empty()) {
         find_correspondences_and_calculate_error(source, correspondences, target_kdtree, max_correspondence_distance, error2);
     } else {
+        ROS_WARN_STREAM("Degeneracy metric unavailable (invalid correspondence distance), scan stamp_us=" << pc_in->header.stamp);
         ROS_WARN_STREAM(source.size() << ", " << target.size() << ", " << max_correspondence_distance);
         ROS_WARN_STREAM("Registration not possible!");
         return false;
@@ -313,8 +392,7 @@ bool LIONode::registerPointsGICP(const pcl::PointCloud<PointType>::Ptr &pc_in,
             output.block<3, 1>(0, 3) = dx.block<3, 1>(3, 0);
             estimation = Sophus::SE3d::fitToSE3(output);
         }
-        transformPoints(estimation, source);
-        transformCovariances(estimation, covariances_source);
+        transformPointsAndCovariances(estimation, source, covariances_source);
         error2 = 0.0;
         find_correspondences_and_calculate_error(source, correspondences, target_kdtree, max_correspondence_distance, error2);
         double prev_fitness = fitness;
@@ -325,12 +403,12 @@ bool LIONode::registerPointsGICP(const pcl::PointCloud<PointType>::Ptr &pc_in,
             fitness = 0.0;
             inlier_rmse = 0.0;
         }
-        if (config_.print_runtime) {
-            ROS_INFO_STREAM("RMSE: " << inlier_rmse 
-                << " (cond1: " << std::fabs(inlier_rmse - prev_rmse) 
-                << "), (cond2: " << std::fabs(inlier_rmse - prev_prev_rmse) 
-                << ") should be < " << config_.gicp_th_rmse);
-        }
+        // if (config_.print_runtime) {
+        //     ROS_INFO_STREAM("RMSE: " << inlier_rmse 
+        //         << " (cond1: " << std::fabs(inlier_rmse - prev_rmse) 
+        //         << "), (cond2: " << std::fabs(inlier_rmse - prev_prev_rmse) 
+        //         << ") should be < " << config_.gicp_th_rmse);
+        // }
         T_icp = estimation * T_icp;
         num_it = j + 1;
         // 3DTK style termination condition
@@ -343,13 +421,52 @@ bool LIONode::registerPointsGICP(const pcl::PointCloud<PointType>::Ptr &pc_in,
         }
     }
 
+    if (!scan_stats_valid || degeneracy_sparsity_ <= 0.0)
+    {
+        ROS_WARN_STREAM("Degeneracy metric unavailable (invalid scan statistics), scan stamp_us=" << pc_in->header.stamp);
+    }
+    else if (correspondences.empty())
+    {
+        ROS_WARN_STREAM("Degeneracy metric unavailable (no correspondences), scan stamp_us=" << pc_in->header.stamp);
+    }
+    else
+    {
+        const auto [hessian, gradient, residual_sum] =
+            BuildLinearSystemGICP(source, target, covariances_source, covariances_target, correspondences, kernel);
+        const Eigen::Matrix3d translation_hessian = hessian.block<3, 3>(3, 3);
+        if (!translation_hessian.allFinite())
+        {
+            ROS_WARN_STREAM("Degeneracy metric unavailable (non-finite Hessian), scan stamp_us=" << pc_in->header.stamp);
+        }
+        else
+        {
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(translation_hessian, Eigen::EigenvaluesOnly);
+            if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite())
+            {
+                ROS_WARN_STREAM("Degeneracy metric unavailable (eigendecomposition failed), scan stamp_us=" << pc_in->header.stamp);
+            }
+
+            /* TODO: compute degeneracy metric and use it to generate keyframes or something */
+            
+            // else
+            // {
+            //     const double min_eigenvalue = solver.eigenvalues().minCoeff();
+            //     const double degeneracy = min_eigenvalue > 0.0
+            //         ? degeneracy_spaciousness_ * degeneracy_spaciousness_ /
+            //               (min_eigenvalue * std::sqrt(degeneracy_sparsity_))
+            //         : std::numeric_limits<double>::infinity();
+            //     ROS_INFO_STREAM_THROTTLE(1.0, "Degeneracy metric: " << degeneracy << ", scan stamp_us=" << pc_in->header.stamp);
+            // }
+        }
+    }
+
     double gicp_elapsed = std::chrono::duration<double, std::milli>
         (std::chrono::high_resolution_clock::now() - gicp_t0).count();
 
     registered_pose = T_icp * initial_guess;
     matching_error = inlier_rmse;
-    if (config_.print_runtime || gicp_elapsed >= 50.0) { 
-        ROS_INFO_STREAM("Performed " << num_it << " iterations in " << gicp_elapsed << " ms");
+    if (config_.print_runtime && gicp_elapsed > 50.0 || num_it >= max_num_iterations) {
+        ROS_WARN_STREAM("Performed " << num_it << " iterations in " << gicp_elapsed << " ms");
     }
     return true;
 }
@@ -362,11 +479,9 @@ std::tuple<Eigen::Matrix6d, Eigen::Vector6d, double> LIONode::BuildLinearSystemG
     const std::vector<Eigen::Vector2i> &corres,
     double kernel)
 {
-    // Another function defintion
+    const bool robust = config_.robust_kernel;
     auto compute_jacobian_and_residual =
-        [&](int i,
-            std::vector<Eigen::Vector6d, Eigen::aligned_allocator<Eigen::Vector6d>> &J_r,
-            std::vector<double> &r, std::vector<double> &w)
+        [&](int i, Eigen::Matrix<double, 3, 6> &J, Eigen::Vector3d &r, Eigen::Vector3d &w)
     {
         const Eigen::Vector3d &vs = source[corres[i][0]];
         const Eigen::Matrix3d &Cs = c_source[corres[i][0]];
@@ -376,50 +491,29 @@ std::tuple<Eigen::Matrix6d, Eigen::Vector6d, double> LIONode::BuildLinearSystemG
         const Eigen::Matrix3d M = Ct + Cs;
         const Eigen::Matrix3d W = computeInverseSqrtSPD(M);
 
-        Eigen::Matrix<double, 3, 6> J;
         Eigen::Matrix3d vs_skew;
         vs_skew << 0, -vs.z(), vs.y(),
             vs.z(), 0, -vs.x(),
             -vs.y(), vs.x(), 0;
-        J.block<3, 3>(0, 0) = -vs_skew;
-        J.block<3, 3>(0, 3) = Eigen::Matrix3d::Identity();
-        J = W * J;
+        J.block<3, 3>(0, 0) = -W * vs_skew;
+        J.block<3, 3>(0, 3) = W;
 
-        constexpr int n_rows = 3;
-        J_r.resize(n_rows);
-        r.resize(n_rows);
-        w.resize(n_rows);
-        for (size_t i = 0; i < n_rows; ++i)
+        r.noalias() = W * d;
+        if (robust)
         {
-            r[i] = W.row(i).dot(d);
-            if (config_.robust_kernel)
-            {
-                w[i] = kernel / square(kernel + square(r[i]));
-            }
-            else
-            {
-                w[i] = 1.0;
-            }
-            J_r[i] = J.row(i);
+            for (int k = 0; k < 3; ++k)
+                w[k] = kernel / square(kernel + square(r[k]));
+        }
+        else
+        {
+            w.setOnes();
         }
     };
-    Eigen::Matrix6d JTJ;
-    Eigen::Vector6d JTr;
-    double r2 = -1.0;
-    std::tie(JTJ, JTr, r2) = ComputeJTJandJTr(compute_jacobian_and_residual, (int)corres.size());
-
-    // Return the accumulated residual sum (variable name fixed from r2_sum to r2)
-    return std::make_tuple(JTJ, JTr, r2);
+    return ComputeJTJandJTr(compute_jacobian_and_residual, static_cast<int>(corres.size()));
 }
 
-std::tuple<Eigen::Matrix6d, Eigen::Vector6d, double> LIONode::ComputeJTJandJTr(
-    std::function<
-        void(int,
-             std::vector<Eigen::Vector6d, Eigen::aligned_allocator<Eigen::Vector6d>> &,
-             std::vector<double> &,
-             std::vector<double> &)>
-        f,
-    int iteration_num)
+template <typename Functor>
+std::tuple<Eigen::Matrix6d, Eigen::Vector6d, double> LIONode::ComputeJTJandJTr(Functor &&f, int iteration_num)
 {
     if (iteration_num <= 0)
     {
@@ -434,24 +528,21 @@ std::tuple<Eigen::Matrix6d, Eigen::Vector6d, double> LIONode::ComputeJTJandJTr(
         Accumulator() : JTJ(Eigen::Matrix6d::Zero()), JTr(Eigen::Vector6d::Zero()), r2_sum(0.0) {}
     };
 
-    Accumulator result = tbb::parallel_reduce(
-        tbb::blocked_range<int>(0, iteration_num),
+    // Deterministic reduction: with simple_partitioner the chunking (and therefore the floating point
+    // summation order) only depends on the range and grain size, not on thread count or scheduling.
+    Accumulator result = tbb::parallel_deterministic_reduce(
+        tbb::blocked_range<int>(0, iteration_num, static_cast<int>(kGrain)),
         Accumulator{},
         [&](const tbb::blocked_range<int> &range, Accumulator acc) -> Accumulator
         {
-            std::vector<double> r;                                                       // residuals per call
-            std::vector<double> w;                                                       // weights per residual row
-            std::vector<Eigen::Vector6d, Eigen::aligned_allocator<Eigen::Vector6d>> J_r; // Jacobian rows
+            Eigen::Matrix<double, 3, 6> J;
+            Eigen::Vector3d r, w;
             for (int i = range.begin(); i < range.end(); ++i)
             {
-                f(i, J_r, r, w);
-                const int rows = static_cast<int>(r.size());
-                for (int j = 0; j < rows; j++)
-                {
-                    acc.JTJ.noalias() += J_r[j] * w[j] * J_r[j].transpose();
-                    acc.JTr.noalias() += J_r[j] * w[j] * r[j];
-                    acc.r2_sum += r[j] * r[j];
-                }
+                f(i, J, r, w);
+                acc.JTJ.noalias() += J.transpose() * w.asDiagonal() * J;
+                acc.JTr.noalias() += J.transpose() * w.cwiseProduct(r);
+                acc.r2_sum += r.squaredNorm();
             }
             return acc;
         },
@@ -461,7 +552,8 @@ std::tuple<Eigen::Matrix6d, Eigen::Vector6d, double> LIONode::ComputeJTJandJTr(
             a.JTr += b.JTr;
             a.r2_sum += b.r2_sum;
             return a;
-        });
+        },
+        tbb::simple_partitioner());
     return std::make_tuple(std::move(result.JTJ), std::move(result.JTr), result.r2_sum);
 }
 
@@ -473,7 +565,7 @@ std::vector<Eigen::Matrix3d> LIONode::computePerPointCovariances(const std::vect
 
     kd_tree_t kdtree(3, points, 10);
 
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size()),
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 64),
         [&](const tbb::blocked_range<size_t> &range)
         {
             // thread-local buffers per range to avoid contention
@@ -501,7 +593,7 @@ std::vector<Eigen::Matrix3d> LIONode::computePerPointCovarianceskdTree(const std
     std::vector<Eigen::Matrix3d> covariances;
     covariances.resize(points.size());
 
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size()),
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 64),
         [&](const tbb::blocked_range<size_t> &range)
         {
             // thread-local buffers per range to avoid contention
@@ -762,7 +854,7 @@ std::vector<Eigen::Vector3d> LIONode::computeNormals(const std::vector<Eigen::Ve
 {
     auto covs = computePerPointCovariances(points);
     std::vector<Eigen::Vector3d> normals(points.size());
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size()),
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 64),
         [&](const tbb::blocked_range<size_t> &range)
         {
             for (size_t i = range.begin(); i < range.end(); ++i)
@@ -784,7 +876,7 @@ std::vector<Eigen::Vector3d> LIONode::computeNormalskdTree(const std::vector<Eig
 {
     auto covs = computePerPointCovarianceskdTree(points, kdtree);
     std::vector<Eigen::Vector3d> normals(points.size());
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size()),
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 64),
         [&](const tbb::blocked_range<size_t> &range)
         {
             for (size_t i = range.begin(); i < range.end(); ++i)

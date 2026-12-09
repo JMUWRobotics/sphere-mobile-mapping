@@ -9,6 +9,9 @@
 
   <depend>catkin</depend>
   <depend>roscpp</depend>
+  <depend>nodelet</depend>
+  <depend>lio_gf_nodelet_manager</depend>
+  <depend>pluginlib</depend>
   <depend>sensor_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
@@ -20,6 +23,7 @@
 
   <!-- The export tag contains other, unspecified, tags -->
   <export>
+    <nodelet plugin="${prefix}/nodelet_plugins.xml" />
     <!-- Other tools can request additional information be placed here -->
 
   </export>
